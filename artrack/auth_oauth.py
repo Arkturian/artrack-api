@@ -73,6 +73,130 @@ def verify_bearer(token: str) -> dict:
         raise HTTPException(status_code=401, detail=f"Invalid token: {e}", headers={"WWW-Authenticate": "Bearer"})
 
 
+# ── Service tokens (auth-api ServicePrincipal, type=service) ─────────────
+# A Federation service calls ArTrack with its OWN short-lived JWT from
+# auth-api's client-credentials grant: sub="service:<name>", type="service",
+# tenant, an exact `permissions` list and no `aud` (#4255). ArTrack checks the
+# permission it needs LITERALLY (no wildcards, no expansion), so auth-api
+# decides how narrow a service is, e.g. "artrack:narration:write:track:30".
+# A service user may only call the routes listed in auth.SERVICE_ROUTES.
+
+SERVICE_TENANT = "arkturian"
+_REVOKED_URL_PATH = "/api/v1/auth/.well-known/revoked-agent-jtis"
+_REVOKED_REFRESH_S = 60
+_REVOKED_MAX_AGE_S = 900  # without a fresh list for 15 min: refuse service tokens
+_revoked: set = set()
+_revoked_as_of: Optional[str] = None
+_revoked_last_ok: float = 0.0
+_revoked_last_try: float = 0.0
+
+
+def _refresh_revoked() -> None:
+    """Fail-closed revocation list: a jti once revoked stays revoked."""
+    import time as _time
+    global _revoked_as_of, _revoked_last_ok, _revoked_last_try
+    now = _time.time()
+    if now - _revoked_last_try < _REVOKED_REFRESH_S:
+        return
+    _revoked_last_try = now
+    try:
+        params = {"since": _revoked_as_of} if _revoked_as_of else None
+        r = httpx.get(f"{settings.AUTH_API_BASE}{_REVOKED_URL_PATH}", params=params, timeout=5)
+        r.raise_for_status()
+        data = r.json()
+        for item in data.get("revoked_jtis") or []:
+            jti = item.get("jti") if isinstance(item, dict) else item
+            if jti:
+                _revoked.add(str(jti))
+        _revoked_as_of = data.get("as_of") or _revoked_as_of
+        _revoked_last_ok = now
+    except Exception as e:  # keep the old list; staleness is checked by the caller
+        logger.warning("revoked-agent-jtis fetch failed: %s", e)
+
+
+def service_claims(token: str) -> Optional[dict]:
+    """Verified claims if `token` is an auth-api SERVICE token, else None.
+
+    None means "not a service token" (the person path handles it). A token
+    that claims type=service but fails any check raises 401/403 here.
+    """
+    import time as _time
+    try:
+        unverified = jwt.decode(token, options={"verify_signature": False})
+    except jwt.InvalidTokenError:
+        return None
+    if unverified.get("type") != "service":
+        return None
+    unauth = {"WWW-Authenticate": "Bearer"}
+    try:
+        key = _jwks().get_signing_key_from_jwt(token).key
+        claims = jwt.decode(
+            token,
+            key,
+            algorithms=["RS256"],
+            issuer=settings.AUTH_ISSUER,
+            options={"verify_aud": False, "require": ["exp", "iss", "sub", "jti"]},
+        )
+    except jwt.PyJWKClientError as e:
+        logger.warning("JWKS lookup failed (service token): %s", e)
+        raise HTTPException(status_code=401, detail="Invalid token", headers=unauth)
+    except jwt.InvalidTokenError as e:
+        raise HTTPException(status_code=401, detail=f"Invalid token: {e}", headers=unauth)
+    # Audience tokens (#3721) carry no rights and belong to another receiver.
+    if "aud" in claims:
+        raise HTTPException(status_code=401, detail="Service token with aud is not accepted here", headers=unauth)
+    sub = str(claims.get("sub") or "")
+    if not sub.startswith("service:") or len(sub) <= len("service:"):
+        raise HTTPException(status_code=401, detail="Service token without service:<name> subject", headers=unauth)
+    if claims.get("tenant") != SERVICE_TENANT:
+        raise HTTPException(status_code=403, detail="Service token of another tenant")
+    _refresh_revoked()
+    if _time.time() - _revoked_last_ok > _REVOKED_MAX_AGE_S:
+        raise HTTPException(status_code=503, detail="Revocation list of auth-api unavailable, service tokens refused")
+    if str(claims.get("jti")) in _revoked:
+        raise HTTPException(status_code=401, detail="Service token revoked", headers=unauth)
+    if not isinstance(claims.get("permissions"), list):
+        claims["permissions"] = []
+    return claims
+
+
+def service_user(claims: dict, db: Session) -> User:
+    """The ArTrack user a service acts as: `<name>@service`, trust "service".
+
+    Its own row keeps authorship attributable (created_by, logs). The trust
+    level grants nothing by itself; routes check the token's permissions.
+    """
+    from .auth import generate_api_key
+    name = str(claims["sub"])[len("service:"):]
+    email = f"{name}@service"
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        user = User(
+            email=email,
+            display_name=f"Dienst {name}",
+            password_hash="",
+            api_key=generate_api_key(),  # unused; the column is unique and not null-safe everywhere
+            trust_level="service",
+            device_ids=[],
+        )
+        db.add(user)
+    user.last_active_at = datetime.utcnow()
+    db.commit()
+    db.refresh(user)
+    user._service_sub = claims["sub"]
+    user._service_permissions = frozenset(str(p) for p in claims.get("permissions") or [])
+    return user
+
+
+def has_service_permission(user, permission: str) -> bool:
+    """True if `user` is a service caller whose token lists `permission` literally."""
+    return permission in (getattr(user, "_service_permissions", None) or ())
+
+
+def is_service_user(user) -> bool:
+    return bool(getattr(user, "_service_sub", None))
+
+
 def is_admin(claims: dict) -> bool:
     if claims.get("sub") in settings.AUTH_ADMIN_SUBS:
         return True

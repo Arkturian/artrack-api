@@ -145,12 +145,38 @@ def _note_master_key_use(request: Request) -> None:
         pass
 
 
+# Routes a service token (auth-api ServicePrincipal) may call at all (#4255).
+# The route itself then checks the token's permission for the track; any
+# other endpoint answers 403 to a service caller, whatever its trust level.
+SERVICE_ROUTES = (
+    (("GET", "PUT"), re.compile(r"^/tracks/\d+/knowledge/(pois|routes|segments)/[^/]+/[^/]+/?$")),
+    (("GET", "PUT"), re.compile(r"^/tracks/\d+/story-points/\d+/[^/]+/?$")),
+)
+
+
+def _service_route_allowed(request: Request) -> bool:
+    path = request.url.path
+    return any(request.method in methods and rx.match(path) for methods, rx in SERVICE_ROUTES)
+
+
+def _enforce_service_scope(user: Optional[User], request: Request) -> None:
+    if user is not None and getattr(user, "_service_sub", None) and not _service_route_allowed(request):
+        raise HTTPException(status_code=403, detail="Service token is not allowed on this endpoint")
+
+
 def _bearer_user(authorization: Optional[str], db: Session) -> Optional[User]:
-    """Person signed in via auth-api (dashboard). None when no Bearer header."""
+    """Person signed in via auth-api (dashboard), or a service token.
+
+    None when there is no Bearer header.
+    """
     if not authorization or not authorization.lower().startswith("bearer "):
         return None
-    from .auth_oauth import verify_bearer, user_for_claims
-    return user_for_claims(verify_bearer(authorization[7:].strip()), db)
+    from .auth_oauth import verify_bearer, user_for_claims, service_claims, service_user
+    token = authorization[7:].strip()
+    claims = service_claims(token)
+    if claims is not None:
+        return service_user(claims, db)
+    return user_for_claims(verify_bearer(token), db)
 
 
 def get_current_user(
@@ -163,6 +189,7 @@ def get_current_user(
     if not api_key:
         bearer = _bearer_user(authorization, db)
         if bearer is not None:
+            _enforce_service_scope(bearer, request)
             return bearer
     user = verify_api_key(api_key, db)
     if not user:
@@ -182,6 +209,7 @@ def get_current_user(
     return user
 
 def get_current_user_optional(
+    request: Request,
     api_key: str = Header(None, alias="X-API-KEY"),
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db)
@@ -189,9 +217,13 @@ def get_current_user_optional(
     """Get current user from API key or Bearer (optional - returns None if not authenticated)"""
     if not api_key and authorization:
         try:
-            return _bearer_user(authorization, db)
+            user = _bearer_user(authorization, db)
         except HTTPException:
             return None
+        # A service caller outside its routes reads anonymously, never as itself.
+        if user is not None and getattr(user, "_service_sub", None) and not _service_route_allowed(request):
+            return None
+        return user
     return verify_api_key(api_key, db)
 
 def get_user_by_email(db: Session, email: str) -> Optional[User]:

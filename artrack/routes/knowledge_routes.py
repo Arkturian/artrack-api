@@ -18,12 +18,14 @@ Endpoints (Track-Level):
 """
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 from pydantic import BaseModel
 import httpx
+import hashlib
 import json
 import logging
 import uuid
@@ -33,6 +35,7 @@ from ..config import settings
 from ..database import get_db, SessionLocal
 from ..models import Track, Waypoint, TrackRoute
 from ..auth import get_current_user, User
+from ..auth_oauth import has_service_permission, is_service_user
 from ..content_client import (
     get_narration_knowledge,
     get_narration_post,
@@ -51,7 +54,7 @@ logger = logging.getLogger(__name__)
 # File-based job storage (shared between workers)
 import os
 import tempfile
-from artrack.collaboration_models import can_read_track
+from artrack.collaboration_models import can_read_track, can_write_waypoints
 
 JOBS_FILE = "/tmp/artrack_generation_jobs.json"
 
@@ -1752,7 +1755,8 @@ def _cue_auth_track(db: Session, track_id: int, current_user: User) -> Track:
     return track
 
 
-def _cue_resolve_target(track_id: int, persona: Optional[str], lang: Optional[str]):
+def _cue_resolve_target(track_id: int, persona: Optional[str], lang: Optional[str],
+                        fallback_status: int = 409):
     """Pick WHICH narration doc the cue write targets: canonical or a variant.
 
     Without persona/lang → the canonical German post (legacy behaviour, resolved
@@ -1793,7 +1797,7 @@ def _cue_resolve_target(track_id: int, persona: Optional[str], lang: Optional[st
         )
     if resolved.get("fallback_applied"):
         raise HTTPException(
-            status_code=409,
+            status_code=fallback_status,
             detail=(
                 f"Refusing to write through a fallback: requested persona={persona or '*'} "
                 f"lang={lang or '*'}, resolver offered persona={resolved.get('persona_id')} "
@@ -1813,7 +1817,8 @@ def _cue_resolve_target(track_id: int, persona: Optional[str], lang: Optional[st
 
 
 def _cue_load_slot(track_id: int, section: str, item_id: str, slot: str,
-                   persona: Optional[str] = None, lang: Optional[str] = None):
+                   persona: Optional[str] = None, lang: Optional[str] = None,
+                   fallback_status: int = 409):
     """Validate section/slot, load the narration doc, return (knowledge, slot_dict, post_id).
 
     Creates an empty slot dict if the item exists but the slot has no text yet, so
@@ -1828,7 +1833,7 @@ def _cue_load_slot(track_id: int, section: str, item_id: str, slot: str,
             status_code=400,
             detail=f"Invalid slot '{slot}' for {section} (expected {_CUE_VALID_SLOTS[item_type]})",
         )
-    knowledge, target_post_id, doc_version = _cue_resolve_target(track_id, persona, lang)
+    knowledge, target_post_id, doc_version = _cue_resolve_target(track_id, persona, lang, fallback_status)
     if not knowledge:
         raise HTTPException(status_code=404, detail="No knowledge found for this track")
     items = knowledge.get(section, {})
@@ -1906,6 +1911,7 @@ def add_cue(
     adds a duplicate cue. Use PUT .../cues/{index} to set a known position.
     """
     track = _cue_auth_track(db, track_id, current_user)
+    _narration_lock(db, track_id)
     knowledge, slot_data, target_post_id, doc_version = _cue_load_slot(track_id, section, item_id, slot, persona, lang)
     slot_data["cues"].append({
         "index": len(slot_data["cues"]),
@@ -1931,6 +1937,7 @@ def update_cue(
 ):
     """Partial-update the cue at {index}. Idempotent. 404 if index out of range."""
     track = _cue_auth_track(db, track_id, current_user)
+    _narration_lock(db, track_id)
     knowledge, slot_data, target_post_id, doc_version = _cue_load_slot(track_id, section, item_id, slot, persona, lang)
     cues = slot_data["cues"]
     if index < 0 or index >= len(cues):
@@ -1958,6 +1965,7 @@ def delete_cue(
 ):
     """Remove the cue at {index}; remaining cues are renumbered. 404 if out of range."""
     track = _cue_auth_track(db, track_id, current_user)
+    _narration_lock(db, track_id)
     knowledge, slot_data, target_post_id, doc_version = _cue_load_slot(track_id, section, item_id, slot, persona, lang)
     cues = slot_data["cues"]
     if index < 0 or index >= len(cues):
@@ -1980,6 +1988,7 @@ def reorder_cues(
 ):
     """Reorder cues. body.order must be a permutation of the current indices."""
     track = _cue_auth_track(db, track_id, current_user)
+    _narration_lock(db, track_id)
     knowledge, slot_data, target_post_id, doc_version = _cue_load_slot(track_id, section, item_id, slot, persona, lang)
     cues = slot_data["cues"]
     if sorted(body.order) != list(range(len(cues))):
@@ -1989,6 +1998,283 @@ def reorder_cues(
         )
     slot_data["cues"] = [cues[i] for i in body.order]
     return _cue_persist(track_id, track, knowledge, slot_data, section, item_id, slot, target_post_id, persona, lang, doc_version)
+
+
+# ============ Slot partial update (#4255) ============
+#
+# The editorial page edits one announcement at a time: one slot of one item,
+# in one persona x language cell. Before this there was only the whole German
+# doc (PUT /knowledge) or single cues. These routes write exactly one slot.
+
+def _narration_lock(db: Session, track_id: int) -> None:
+    """Serialise narration writers of one track across all workers.
+
+    The narration doc of a track is rewritten as a whole on every slot or cue
+    change, so two writers on different slots still collide (#1584). The
+    content-api version check turns that into a 409; this transaction-level
+    advisory lock makes ArTrack's own writers queue instead of failing. Held
+    until the request's DB session ends.
+    """
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(7301400, :t)"), {"t": int(track_id)})
+
+
+def _narration_write_auth(db: Session, track_id: int, user: User) -> Track:
+    """Service tokens need `artrack:narration:write:track:<id>` literally;
+    everyone else the cue rule (track owner or admin/moderator)."""
+    if is_service_user(user):
+        track = db.query(Track).filter(Track.id == track_id).first()
+        if not track:
+            raise HTTPException(status_code=404, detail="Track not found")
+        need = f"artrack:narration:write:track:{track_id}"
+        if not has_service_permission(user, need):
+            raise HTTPException(status_code=403, detail=f"Service token lacks permission {need}")
+        return track
+    return _cue_auth_track(db, track_id, user)
+
+
+def _norm_ws(s: str) -> str:
+    return " ".join((s or "").split())
+
+
+def _slot_view(slot_data: Dict) -> Dict:
+    """Text, cues and the derived fields a client needs to edit one slot."""
+    cues = [
+        {
+            "index": i,
+            "text": c.get("text") or "",
+            "audio_storage_id": c.get("audio_storage_id"),
+            "duration_seconds": c.get("duration_seconds") or 0,
+        }
+        for i, c in enumerate(slot_data.get("cues") or [])
+        if isinstance(c, dict)
+    ]
+    text_value = slot_data.get("text") or ""
+    canon = json.dumps({"text": text_value, "cues": [{k: c[k] for k in ("text", "audio_storage_id", "duration_seconds")} for c in cues]},
+                       sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return {
+        "text": text_value,
+        "text_original": slot_data.get("text_original") or "",
+        "edited": bool(slot_data.get("edited")),
+        "cues": cues,
+        "total_duration": sum(c["duration_seconds"] for c in cues),
+        # Precondition token for PUT (expected_hash): covers text and cues of
+        # THIS slot only, so edits in other slots do not cause a 409.
+        "slot_hash": hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16],
+        # True when the spoken cues no longer say the displayed text; None when
+        # the slot has no cues at all (nothing voiced).
+        "gesprochen_weicht_ab": (_norm_ws(" ".join(c["text"] for c in cues)) != _norm_ws(text_value)) if cues else None,
+    }
+
+
+def _apply_slot_update(slot_data: Dict, body: "SlotUpdate") -> None:
+    old_text = slot_data.get("text") or ""
+    if body.text is not None and body.text != old_text:
+        if not slot_data.get("text_original"):
+            slot_data["text_original"] = old_text
+        slot_data["text"] = body.text
+        slot_data["edited"] = True
+    if body.cues is not None:
+        slot_data["cues"] = [
+            {
+                "index": i,
+                "text": c.text,
+                "audio_storage_id": c.audio_storage_id,
+                "duration_seconds": c.duration_seconds or 0,
+            }
+            for i, c in enumerate(body.cues)
+        ]
+
+
+def _check_slot_hash(slot_data: Dict, expected_hash: Optional[str]) -> None:
+    if expected_hash is not None:
+        current = _slot_view(slot_data)["slot_hash"]
+        if current != expected_hash:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "slot_changed", "expected_hash": expected_hash, "current_hash": current,
+                        "message": "The slot was changed by someone else since it was read. Nothing was written."},
+            )
+
+
+class SlotCue(BaseModel):
+    text: str
+    audio_storage_id: Optional[int] = None
+    duration_seconds: Optional[float] = None
+
+
+class SlotUpdate(BaseModel):
+    """Partial update of one slot. `cues: null` keeps the cues (text only);
+    a list replaces them completely ([] removes all)."""
+    text: Optional[str] = None
+    cues: Optional[List[SlotCue]] = None
+    expected_hash: Optional[str] = None      # slot_hash from GET; 409 if the slot changed
+    expected_version: Optional[int] = None   # narration doc version; 409 if ANY slot changed
+
+
+_SLOT_PERSONA_Q = Query(None, description="persona of the target cell, e.g. 'dr_tschauko'; omit both for the canonical German doc")
+_SLOT_LANG_Q = Query(None, description="language of the target cell, e.g. 'en'; the exact cell must exist, a fallback answers 404")
+
+
+@router.get("/{track_id}/knowledge/{section}/{item_id}/{slot}")
+def get_knowledge_slot(
+    track_id: int,
+    section: str,
+    item_id: str,
+    slot: str,
+    persona: Optional[str] = _SLOT_PERSONA_Q,
+    lang: Optional[str] = _SLOT_LANG_Q,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """One slot of one persona x language cell, with `slot_hash` for PUT.
+
+    404 if the cell does not exist (also when only a fallback exists).
+    """
+    track = db.query(Track).filter(Track.id == track_id).first()
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+    if is_service_user(current_user):
+        _narration_write_auth(db, track_id, current_user)
+    elif not can_read_track(track, current_user):
+        raise HTTPException(status_code=403, detail="Access denied")
+    _knowledge, slot_data, target_post_id, doc_version = _cue_load_slot(
+        track_id, section, item_id, slot, persona, lang, fallback_status=404)
+    return {
+        "section": section, "item_id": item_id, "slot": slot,
+        "persona_id": persona, "language": lang, "variant": bool(target_post_id),
+        "content_post_id": target_post_id, "version": doc_version,
+        **_slot_view(slot_data),
+    }
+
+
+@router.put("/{track_id}/knowledge/{section}/{item_id}/{slot}")
+def put_knowledge_slot(
+    track_id: int,
+    section: str,
+    item_id: str,
+    slot: str,
+    body: SlotUpdate,
+    persona: Optional[str] = _SLOT_PERSONA_Q,
+    lang: Optional[str] = _SLOT_LANG_Q,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Set the text and/or the cues of ONE slot in ONE persona x language cell.
+
+    - `text`: new displayed text (omit to keep it).
+    - `cues: null` keeps the cues; the response then shows
+      `gesprochen_weicht_ab: true` if they no longer match the text.
+    - `cues: [...]` replaces all cues of the slot.
+    - Missing cell (or only a fallback): 404, nothing is written, never into
+      the German doc.
+    - `expected_hash` (from GET) guards this slot, `expected_version` the
+      whole doc; both answer 409 without writing.
+    Writers of one track are serialised; only the slot is changed.
+    """
+    track = _narration_write_auth(db, track_id, current_user)
+    if body.text is None and body.cues is None:
+        raise HTTPException(status_code=422, detail="Nothing to change: send text and/or cues")
+    _narration_lock(db, track_id)
+    knowledge, slot_data, target_post_id, doc_version = _cue_load_slot(
+        track_id, section, item_id, slot, persona, lang, fallback_status=404)
+    if body.expected_version is not None and doc_version is not None and int(body.expected_version) != int(doc_version):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "doc_changed", "expected_version": body.expected_version, "current_version": doc_version,
+                    "message": "The narration doc changed since it was read. Nothing was written."},
+        )
+    _check_slot_hash(slot_data, body.expected_hash)
+    _apply_slot_update(slot_data, body)
+    result = _cue_persist(track_id, track, knowledge, slot_data, section, item_id, slot,
+                          target_post_id, persona, lang, doc_version)
+    result.update(_slot_view(slot_data))
+    return result
+
+
+_STORY_SLOTS = ("at_poi", "approaching")
+
+
+def _story_point(db: Session, track_id: int, waypoint_id: int, slot: str, for_update: bool) -> Waypoint:
+    if slot not in _STORY_SLOTS:
+        raise HTTPException(status_code=400, detail=f"Invalid slot '{slot}' (expected {list(_STORY_SLOTS)})")
+    q = db.query(Waypoint).filter(Waypoint.id == waypoint_id, Waypoint.track_id == track_id)
+    if for_update:
+        q = q.with_for_update()  # row lock: concurrent slot writes queue up
+    wp = q.first()
+    if not wp or wp.waypoint_type != "story_point":
+        raise HTTPException(status_code=404, detail=f"Story point {waypoint_id} not found on track {track_id}")
+    return wp
+
+
+def _story_view(wp: Waypoint, slot: str) -> Dict:
+    meta = wp.metadata_json or {}
+    slot_data = (meta.get("knowledge") or {}).get(slot)
+    return {
+        "waypoint_id": wp.id, "slot": slot, "archived": bool(wp.archived),
+        "character": meta.get("character") or meta.get("narrator"),
+        "language": meta.get("language"),
+        **_slot_view(slot_data if isinstance(slot_data, dict) else {}),
+    }
+
+
+@router.get("/{track_id}/story-points/{waypoint_id}/{slot}")
+def get_story_point_slot(
+    track_id: int,
+    waypoint_id: int,
+    slot: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Text and cues of one slot of a story point (metadata_json.knowledge.<slot>)."""
+    track = db.query(Track).filter(Track.id == track_id).first()
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+    if is_service_user(current_user):
+        _narration_write_auth(db, track_id, current_user)
+    elif not can_read_track(track, current_user):
+        raise HTTPException(status_code=403, detail="Access denied")
+    return _story_view(_story_point(db, track_id, waypoint_id, slot, for_update=False), slot)
+
+
+@router.put("/{track_id}/story-points/{waypoint_id}/{slot}")
+def put_story_point_slot(
+    track_id: int,
+    waypoint_id: int,
+    slot: str,
+    body: SlotUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Set text and/or cues of one story point slot without touching the rest
+    of metadata_json. Same body as the knowledge slot route; `expected_hash`
+    guards the slot (409), `expected_version` is not used here."""
+    if is_service_user(current_user):
+        _narration_write_auth(db, track_id, current_user)
+    else:
+        track = db.query(Track).filter(Track.id == track_id).first()
+        if not track:
+            raise HTTPException(status_code=404, detail="Track not found")
+        if not can_write_waypoints(track, current_user, "edit"):
+            raise HTTPException(status_code=403, detail="Access denied")
+    if body.text is None and body.cues is None:
+        raise HTTPException(status_code=422, detail="Nothing to change: send text and/or cues")
+    wp = _story_point(db, track_id, waypoint_id, slot, for_update=True)
+    meta = dict(wp.metadata_json or {})
+    knowledge = dict(meta.get("knowledge") or {})
+    slot_data = dict(knowledge.get(slot) or {}) if isinstance(knowledge.get(slot), dict) else {}
+    _check_slot_hash(slot_data, body.expected_hash)
+    _apply_slot_update(slot_data, body)
+    if body.cues is not None or "cues" in slot_data:
+        slot_data["total_duration"] = _cue_reindex_and_total(slot_data.setdefault("cues", []))
+    knowledge[slot] = slot_data
+    meta["knowledge"] = knowledge
+    wp.metadata_json = meta
+    flag_modified(wp, "metadata_json")
+    wp.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(wp)
+    return {"success": True, **_story_view(wp, slot)}
 
 
 @router.delete("/{track_id}/knowledge")
