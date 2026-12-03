@@ -8,7 +8,7 @@ Each track's knowledge (narratives) is stored as a single JSON post.
 import httpx
 import json
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 from .config import settings
 
@@ -363,3 +363,63 @@ def delete_narration_post(track_id: int) -> bool:
     except httpx.RequestError as e:
         logger.error(f"Content API request failed: {e}")
         return False
+
+
+# ── Narration cells of a track: list, read, create, delete (#4888) ─────────
+# Used by the track copy service. Each cell is one post addressed by
+# (track_id, persona, lang) through the content resolver.
+
+class ContentError(RuntimeError):
+    """content-api answered with an error; the message names the call."""
+
+
+def list_narration_cells(track_id: int) -> List[Dict[str, Any]]:
+    """Every exact (persona, lang) cell of a track: [{persona, lang, post_id}].
+
+    [] when the track has no narration at all. Raises ContentError when the
+    resolver cannot be asked, so a caller never mistakes an outage for "none".
+    """
+    with httpx.Client(timeout=_READ_TIMEOUT * 3, follow_redirects=True, headers=_AUTH_HEADERS) as client:
+        resp = client.get(f"{CONTENT_API_BASE}/api/v1/narrations/languages", params={"track_id": track_id})
+        if resp.status_code == 404:
+            return []
+        if resp.status_code != 200:
+            raise ContentError(f"narrations/languages track {track_id}: HTTP {resp.status_code}")
+        cells = []
+        for persona, langs in (resp.json().get("per_persona") or {}).items():
+            for lang in langs:
+                r = client.get(f"{CONTENT_API_BASE}/api/v1/narrations",
+                               params={"track_id": track_id, "persona": persona, "lang": lang, "fallback": "false"})
+                if r.status_code != 200:
+                    raise ContentError(f"narrations {persona}/{lang} track {track_id}: HTTP {r.status_code}")
+                data = r.json()
+                if data.get("fallback_applied") or not data.get("post_id"):
+                    raise ContentError(f"narrations {persona}/{lang} track {track_id}: no exact cell")
+                cells.append({"persona": persona, "lang": lang, "post_id": int(data["post_id"])})
+        return cells
+
+
+def get_post(post_id: int) -> Dict[str, Any]:
+    """Full post (all fields, content as stored). Raises ContentError."""
+    with httpx.Client(timeout=_READ_TIMEOUT * 3, follow_redirects=True, headers=_AUTH_HEADERS) as client:
+        resp = client.get(f"{CONTENT_API_BASE}/api/v1/posts/{post_id}/")
+    if resp.status_code != 200:
+        raise ContentError(f"post {post_id}: HTTP {resp.status_code}")
+    return resp.json()
+
+
+def create_post(post_data: Dict[str, Any]) -> int:
+    """Create a post, return its id. Raises ContentError."""
+    with httpx.Client(timeout=_WRITE_TIMEOUT, follow_redirects=True, headers=_AUTH_HEADERS) as client:
+        resp = client.post(f"{CONTENT_API_BASE}/api/v1/posts/", json=post_data)
+    if resp.status_code not in (200, 201):
+        raise ContentError(f"create post {post_data.get('slug')}: HTTP {resp.status_code} {resp.text[:200]}")
+    return int(resp.json()["id"])
+
+
+def delete_post(post_id: int) -> None:
+    """Delete a post. Already gone (404) counts as deleted. Raises ContentError."""
+    with httpx.Client(timeout=_WRITE_TIMEOUT, follow_redirects=True, headers=_AUTH_HEADERS) as client:
+        resp = client.delete(f"{CONTENT_API_BASE}/api/v1/posts/{post_id}/")
+    if resp.status_code not in (200, 204, 404):
+        raise ContentError(f"delete post {post_id}: HTTP {resp.status_code}")

@@ -266,6 +266,9 @@ class SnapBody(BaseModel):
     name: Optional[str] = None
     vorschau: bool = False
     abstand_m: float = Field(50.0, ge=10, le=300, description="Ankerabstand entlang der Route")
+    runden_m: Optional[float] = Field(None, gt=0, le=100, description="Ecken der OSM-Linie mit Kreisboegen bis zu diesem Radius abrunden (ohne: eckig wie OSM)")
+    runden_max_abweichung_m: float = Field(2.5, gt=0, le=20, description="Hoechstens so weit weicht die gerundete Linie von der OSM-Linie ab")
+    schritt_m: float = Field(3.0, ge=0.5, le=20, description="Groesster Punktabstand der gerundeten Linie (Boegen dichter)")
 
 
 @router.post("/{track_id}/routes/{route_id}/osm-snap")
@@ -283,6 +286,21 @@ def osm_snap(track_id: int, route_id: int, body: SnapBody, db: Session = Depends
         res = on.snap_route(net, coords, step_m=body.abstand_m)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    rundung = None
+    if body.runden_m:
+        rr = on.round_corners(res["coords"], body.runden_m, body.runden_max_abweichung_m, body.schritt_m)
+        rundung = {
+            "radius_m": body.runden_m,
+            "max_abweichung_erlaubt_m": body.runden_max_abweichung_m,
+            "schritt_m": body.schritt_m,
+            "ecken": rr["ecken"],
+            # measured against the snapped OSM line, both directions
+            "max_abweichung_m": rr["max_abweichung_m"],
+            "punkte_osm": len(res["coords"]),
+        }
+        res["coords"] = rr["coords"]
+        res["length_m"] = round(on._polyline_length(rr["coords"]), 1)
+        res["abweichung_m"] = on.deviation_stats(coords, rr["coords"])
     meta = {
         "quelle": "osm",
         "verfahren": "einrasten",
@@ -293,8 +311,11 @@ def osm_snap(track_id: int, route_id: int, body: SnapBody, db: Session = Depends
         "abweichung_m": res["abweichung_m"],
         "luecken": res["luecken"],
         "bearbeitet": False,
+        **({"rundung": rundung} if rundung else {}),
     }
     stats = {k: res[k] for k in ("length_m", "laenge_original_m", "abweichung_m", "luecken")}
+    if rundung:
+        stats["rundung"] = rundung
     if body.vorschau:
         return {"vorschau": True, "coords": res["coords"], **stats}
     name = body.name or f"{src.name} (OSM-Entwurf)"

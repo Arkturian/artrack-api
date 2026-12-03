@@ -119,6 +119,8 @@ app.include_router(segments_routes.router, prefix="/segments", tags=["Segments"]
 # vor routes_routes: /routes/osm-generate darf nicht als /routes/{route_id} enden
 app.include_router(osm_route_routes.router, prefix="/tracks", tags=["OSM-Routen"])
 app.include_router(routes_routes.router, prefix="/tracks", tags=["Routes"])
+from artrack.routes import track_copy_routes
+app.include_router(track_copy_routes.router, prefix="/tracks", tags=["Track-Kopie"])
 app.include_router(guide_routes.router, prefix="/guides", tags=["Audio Guides"])
 app.include_router(categories_routes.router, prefix="/categories", tags=["Categories"])
 app.include_router(knowledge_routes.router, prefix="/tracks", tags=["Route Knowledge"])

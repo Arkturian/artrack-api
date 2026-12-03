@@ -371,6 +371,106 @@ def snap_route(net: Network, coords: list, step_m: float = 50.0) -> dict:
     }
 
 
+def _densify(coords: list, max_step_m: float) -> list:
+    """Keep every vertex; split segments longer than max_step_m evenly."""
+    out = [list(coords[0])]
+    for a, b in zip(coords, coords[1:]):
+        d = _haversine(a[0], a[1], b[0], b[1])
+        n = int(math.ceil(d / max_step_m)) if d > max_step_m else 1
+        for k in range(1, n):
+            t = k / n
+            out.append([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        out.append(list(b))
+    return out
+
+
+def _lateral_max(a_coords: list, b_coords: list) -> float:
+    """Largest distance of any point of either line to the other line (m)."""
+    d1 = deviation_stats(a_coords, b_coords).get("max", 0.0) if len(b_coords) >= 2 else 0.0
+    d2 = deviation_stats(b_coords, a_coords).get("max", 0.0) if len(a_coords) >= 2 else 0.0
+    return max(d1, d2)
+
+
+def round_corners(coords: list, radius_m: float, max_abweichung_m: float = 2.5, schritt_m: float = 3.0) -> dict:
+    """Replace every bend of a polyline by a circular arc, then resample.
+
+    OSM ways are finely noded but bend in hard kinks. At each inner vertex the
+    corner is cut by an arc tangent to both legs. Its radius is the largest
+    value that respects all three limits:
+
+    - `radius_m` (wanted roundness),
+    - half the length of each neighbouring leg, so arcs of neighbouring
+      corners never overlap and the line keeps its vertices' order,
+    - `max_abweichung_m`: an arc of radius r over a deflection theta passes
+      the corner at r * (1/cos(theta/2) - 1); r is capped so that this never
+      exceeds the limit (the line stays inside the path).
+
+    Arcs are sampled every metre; straight stretches are filled up so that no
+    gap exceeds `schritt_m`. A uniform resample would cut small arcs by a chord
+    and break the deviation limit, so the arc points are kept. Returns
+    {coords, ecken (number of rounded corners), max_abweichung_m (measured,
+    both directions, against the input line)}. Pure function, no I/O.
+    """
+    if radius_m <= 0:
+        raise ValueError("radius_m muss > 0 sein")
+    if schritt_m <= 0:
+        raise ValueError("schritt_m muss > 0 sein")
+    pts = []
+    for c in coords:
+        if not pts or (abs(pts[-1][0] - c[0]) > 1e-9 or abs(pts[-1][1] - c[1]) > 1e-9):
+            pts.append([float(c[0]), float(c[1])])
+    if len(pts) < 3:
+        out = _densify(pts, schritt_m) if len(pts) >= 2 else pts
+        return {"coords": out, "ecken": 0, "max_abweichung_m": round(_lateral_max(pts, out), 2) if len(pts) >= 2 else 0.0}
+
+    lat0 = pts[0][0]
+    kx = 111320.0 * math.cos(math.radians(lat0))
+    ky = 111320.0
+    xy = np.array([[p[1] * kx, p[0] * ky] for p in pts])
+
+    out_xy = [xy[0]]
+    ecken = 0
+    for i in range(1, len(xy) - 1):
+        a, b, c = xy[i - 1], xy[i], xy[i + 1]
+        la, lc = float(np.hypot(*(b - a))), float(np.hypot(*(c - b)))
+        u_in, u_out = (b - a) / la, (c - b) / lc
+        cos_t = float(np.clip(np.dot(u_in, u_out), -1.0, 1.0))
+        theta = math.acos(cos_t)  # deflection angle, 0 = straight
+        if theta < 1e-3 or theta > math.pi - 1e-3:
+            out_xy.append(b)  # straight on, or a full reversal (keep as is)
+            continue
+        tan_half = math.tan(theta / 2)
+        r = min(radius_m, (min(la, lc) / 2) / tan_half)
+        sag = 1.0 / math.cos(theta / 2) - 1.0
+        if sag > 0:
+            r = min(r, max_abweichung_m / sag)
+        if r < 0.05:
+            out_xy.append(b)
+            continue
+        t = r * tan_half
+        start, end = b - u_in * t, b + u_out * t
+        turn = 1.0 if (u_in[0] * u_out[1] - u_in[1] * u_out[0]) > 0 else -1.0
+        normal = np.array([-u_in[1], u_in[0]]) * turn  # towards the inside of the bend
+        center = start + normal * r
+        phi0 = math.atan2(*(start - center)[::-1])
+        n = max(2, int(math.ceil(r * theta / min(schritt_m, 1.0))))
+        out_xy.append(start)
+        for k in range(1, n):
+            phi = phi0 + turn * theta * k / n
+            out_xy.append(center + r * np.array([math.cos(phi), math.sin(phi)]))
+        out_xy.append(end)
+        ecken += 1
+    out_xy.append(xy[-1])
+
+    rounded = [[float(p[1] / ky), float(p[0] / kx)] for p in out_xy]
+    result = _densify(rounded, schritt_m)
+    return {
+        "coords": result,
+        "ecken": ecken,
+        "max_abweichung_m": round(_lateral_max(pts, result), 2),
+    }
+
+
 def lines_geojson(data: dict, kind: str) -> dict:
     feats = []
     for w in data["ways"]:
