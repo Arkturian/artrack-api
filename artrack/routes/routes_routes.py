@@ -780,7 +780,7 @@ async def get_route_polyline(
     track = db.query(Track).filter(Track.id == track_id).first()
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if track.created_by != current_user.id and track.visibility == "private" and current_user.trust_level not in ("admin", "moderator"):
+    if not can_read_track(track, current_user):
         raise HTTPException(status_code=403, detail="Access denied")
     _, polylines = _get_membership_geometry(db, track_id, track)
     poly = polylines.get(route_id)
@@ -814,7 +814,7 @@ async def get_route_profile(
     track = db.query(Track).filter(Track.id == track_id).first()
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if track.created_by != current_user.id and track.visibility == "private" and current_user.trust_level not in ("admin", "moderator"):
+    if not can_read_track(track, current_user):
         raise HTTPException(status_code=403, detail="Access denied")
     route = db.query(TrackRouteModel).filter(
         TrackRouteModel.id == route_id, TrackRouteModel.track_id == track_id

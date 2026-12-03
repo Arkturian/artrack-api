@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .. import content_client
 from ..auth import get_current_user
-from ..collaboration_models import can_read_track, get_user_permissions
+from ..collaboration_models import get_user_permissions
 from ..database import get_db
 from ..models import Track, User
 from ..services.track_copy import CopyError, TrackCopier
@@ -57,7 +57,7 @@ def copy_track(track_id: int, body: CopyBody, copier: TrackCopier = Depends(_cop
     src = db.query(Track).filter(Track.id == track_id).first()
     if not src:
         raise HTTPException(status_code=404, detail="Track not found")
-    if not can_read_track(src, current_user) or not _may_write(src, current_user):
+    if not _may_write(src, current_user):
         raise HTTPException(status_code=403, detail="Kopieren braucht Schreibrechte am Track")
     readers = []
     for email in body.leser:
