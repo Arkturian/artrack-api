@@ -2977,15 +2977,6 @@ def _by_knowledge_candidates(db: Session, track_id: Optional[int], include_archi
     return out
 
 
-def _enforce_service_by_knowledge(user, track_id: Optional[int]) -> None:
-    """A service reads the index of one named track only, with its permission."""
-    if not is_service_user(user):
-        return
-    if track_id is None:
-        raise HTTPException(status_code=403, detail="Service token needs track_id here")
-    require_service_permission(user, waypoints_read_permission(track_id))
-
-
 @router.get("/waypoints/by-knowledge")
 def get_waypoints_by_knowledge_batch(
     ids: str,
@@ -3005,7 +2996,6 @@ def get_waypoints_by_knowledge_batch(
               count, waypoints: [...]}}} — every requested id is present,
               unknown ids with count 0.
     """
-    _enforce_service_by_knowledge(current_user, track_id)
     wanted = []
     for part in ids.split(","):
         part = part.strip()
@@ -3020,7 +3010,7 @@ def get_waypoints_by_knowledge_batch(
     if len(wanted) > 500:
         raise HTTPException(status_code=400, detail="ids: hoechstens 500")
     results = {k: [] for k in wanted}
-    for k, rows in _by_knowledge_candidates(db, track_id, include_archived, wanted).items():
+    for k, rows in _readable_by_knowledge(db, current_user, track_id, include_archived, wanted).items():
         for w, meta in rows:
             item = _by_knowledge_item(w, meta, int(k), primary_only)
             if item is not None:
@@ -3030,6 +3020,33 @@ def get_waypoints_by_knowledge_batch(
         "include_archived": include_archived,
         "results": {k: {"knowledge_id": int(k), "count": len(v), "waypoints": v} for k, v in results.items()},
     }
+
+
+def _require_by_knowledge_access(db: Session, user, track_id: Optional[int]) -> None:
+    """Read access to the named track (#6479). A service must name one (#6478)."""
+    if is_service_user(user):
+        if track_id is None:
+            raise HTTPException(status_code=403, detail="Service token needs track_id here")
+        require_service_permission(user, waypoints_read_permission(track_id))
+        return
+    if track_id is None:
+        return  # all tracks: _readable_rows drops what the caller may not read
+    track = db.query(Track).filter(Track.id == track_id).first()
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+    if not can_read_track(track, user):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+
+def _readable_by_knowledge(db: Session, user, track_id: Optional[int], include_archived: bool, keys) -> dict:
+    """{key: [(waypoint, meta)]}, limited to tracks the caller may read."""
+    _require_by_knowledge_access(db, user, track_id)
+    found = _by_knowledge_candidates(db, track_id, include_archived, keys)
+    if track_id is not None:
+        return found
+    ids = {w.track_id for rows in found.values() for w, _ in rows}
+    readable = {t.id for t in db.query(Track).filter(Track.id.in_(ids)).all() if can_read_track(t, user)}
+    return {k: [(w, m) for w, m in rows if w.track_id in readable] for k, rows in found.items()}
 
 
 @router.get("/waypoints/by-knowledge/{knowledge_id}")
@@ -3060,10 +3077,9 @@ def get_waypoints_by_knowledge(
     # Match against the canonical knowledge_ids[] list AND the legacy scalar
     # knowledge_id (1:1 records). Done in Python for robustness across backends
     # and JSON shapes (list-contains is awkward/non-portable in json_extract).
-    _enforce_service_by_knowledge(current_user, track_id)
     key = str(knowledge_id)
     out = []
-    for w, meta in _by_knowledge_candidates(db, track_id, include_archived, [key])[key]:
+    for w, meta in _readable_by_knowledge(db, current_user, track_id, include_archived, [key])[key]:
         item = _by_knowledge_item(w, meta, knowledge_id, primary_only)
         if item is not None:
             out.append(item)

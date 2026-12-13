@@ -1251,6 +1251,7 @@ async def start_generate_track_knowledge(
 async def get_generation_status(
     track_id: int,
     job_id: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
@@ -1258,6 +1259,11 @@ async def get_generation_status(
 
     Returns progress, and when complete, the generated knowledge.
     """
+    track = db.query(Track).filter(Track.id == track_id).first()
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+    if not can_read_track(track, current_user):
+        raise HTTPException(status_code=403, detail="Access denied")
     job = _get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
