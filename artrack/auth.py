@@ -151,6 +151,11 @@ def _note_master_key_use(request: Request) -> None:
 SERVICE_ROUTES = (
     (("GET", "PUT"), re.compile(r"^/tracks/\d+/knowledge/(pois|routes|segments)/[^/]+/[^/]+/?$")),
     (("GET", "PUT"), re.compile(r"^/tracks/\d+/story-points/\d+/[^/]+/?$")),
+    # Waypoints and their knowledge links (#6478), see docs/DIENST_ZUGANG.md
+    (("GET",), re.compile(r"^/tracks/\d+/waypoints/detail/?$")),
+    (("GET",), re.compile(r"^/waypoints/\d+/?$")),
+    (("GET",), re.compile(r"^/tracks/waypoints/by-knowledge(/\d+)?/?$")),
+    (("PUT",), re.compile(r"^/tracks/\d+/waypoints/knowledge-links/?$")),
 )
 
 

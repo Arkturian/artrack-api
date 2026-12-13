@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 import logging
 import math
@@ -10,10 +10,16 @@ import time
 
 from ..database import get_db
 from ..auth import get_current_user
+from ..auth_oauth import (
+    is_service_user,
+    knowledge_links_write_permission,
+    require_service_permission,
+    waypoints_read_permission,
+)
 from ..config import settings
 from ..models import Track, TrackRoute as TrackRouteModel, Waypoint
 from ..asset_urls import enrich_asset, resolve_audio_url, resolve_hls_url
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from .track_report_generator import generate_track_report
 
 # ── has_3d lookup (Knowledge bulk endpoint, shared across pretty + context-at) ──
@@ -2778,6 +2784,16 @@ class KnowledgeLinkBatch(BaseModel):
     #   - a list of ints   → multiple knowledge links (1:n, e.g. an info board)
     #   - null / []        → clear all links
     links: dict
+    # Optional new titles, { "<waypoint_id>": "<title>" }. Only for waypoints
+    # that are also in `links` (linking a species names its pin, #6478).
+    titles: Dict[str, str] = {}
+
+    @model_validator(mode="after")
+    def _titles_only_for_links(self):
+        extra = sorted(set(self.titles) - {str(k) for k in self.links})
+        if extra:
+            raise ValueError(f"titles without links entry: {extra}")
+        return self
 
 
 def _normalize_kids(value) -> list:
@@ -2828,12 +2844,16 @@ async def set_waypoint_knowledge_links(
 
     Body: {"links": {"24977": 285, "24988": [83, 267], "24990": null}}
       int → single link · list → multiple links · null/[] → clear.
-    Only the track creator may modify.
+    Optional `titles` sets metadata_json.title of waypoints named in `links`.
+    Only the track creator may modify, or a service with
+    `artrack:knowledge-links:write:track:<id>` (#6478).
     """
     track = db.query(Track).filter(Track.id == track_id).first()
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
-    if track.created_by != current_user.id:
+    if is_service_user(current_user):
+        require_service_permission(current_user, knowledge_links_write_permission(track_id))
+    elif track.created_by != current_user.id:
         raise HTTPException(status_code=403, detail="Only track creator can set knowledge links")
 
     from sqlalchemy.orm.attributes import flag_modified
@@ -2850,6 +2870,8 @@ async def set_waypoint_knowledge_links(
             continue
         meta = dict(wp.metadata_json or {})
         _apply_knowledge_ids(meta, _normalize_kids(value))
+        if str(wp_id_str) in body.titles:
+            meta["title"] = body.titles[str(wp_id_str)]
         wp.metadata_json = meta
         flag_modified(wp, "metadata_json")
         updated.append(int(wp_id_str))
@@ -2955,6 +2977,15 @@ def _by_knowledge_candidates(db: Session, track_id: Optional[int], include_archi
     return out
 
 
+def _enforce_service_by_knowledge(user, track_id: Optional[int]) -> None:
+    """A service reads the index of one named track only, with its permission."""
+    if not is_service_user(user):
+        return
+    if track_id is None:
+        raise HTTPException(status_code=403, detail="Service token needs track_id here")
+    require_service_permission(user, waypoints_read_permission(track_id))
+
+
 @router.get("/waypoints/by-knowledge")
 def get_waypoints_by_knowledge_batch(
     ids: str,
@@ -2974,6 +3005,7 @@ def get_waypoints_by_knowledge_batch(
               count, waypoints: [...]}}} — every requested id is present,
               unknown ids with count 0.
     """
+    _enforce_service_by_knowledge(current_user, track_id)
     wanted = []
     for part in ids.split(","):
         part = part.strip()
@@ -3028,6 +3060,7 @@ def get_waypoints_by_knowledge(
     # Match against the canonical knowledge_ids[] list AND the legacy scalar
     # knowledge_id (1:1 records). Done in Python for robustness across backends
     # and JSON shapes (list-contains is awkward/non-portable in json_extract).
+    _enforce_service_by_knowledge(current_user, track_id)
     key = str(knowledge_id)
     out = []
     for w, meta in _by_knowledge_candidates(db, track_id, include_archived, [key])[key]:

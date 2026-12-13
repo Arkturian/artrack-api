@@ -197,6 +197,20 @@ def is_service_user(user) -> bool:
     return bool(getattr(user, "_service_sub", None))
 
 
+def require_service_permission(user, permission: str) -> None:
+    """403 unless the service token lists `permission` literally."""
+    if not has_service_permission(user, permission):
+        raise HTTPException(status_code=403, detail=f"Service token lacks permission {permission}")
+
+
+def waypoints_read_permission(track_id: int) -> str:
+    return f"artrack:waypoints:read:track:{track_id}"
+
+
+def knowledge_links_write_permission(track_id: int) -> str:
+    return f"artrack:knowledge-links:write:track:{track_id}"
+
+
 def is_admin(claims: dict) -> bool:
     if claims.get("sub") in settings.AUTH_ADMIN_SUBS:
         return True

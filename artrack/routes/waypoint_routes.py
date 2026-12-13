@@ -20,6 +20,7 @@ from ..models import (
     MediaAnalysis, User, WaypointDetailResponse, WaypointListItem, WaypointLocation, SimpleUserRef, StorageObject
 )
 from ..auth import get_current_user
+from ..auth_oauth import is_service_user, require_service_permission, waypoints_read_permission
 from ..asset_urls import enrich_asset, enrich_assets_in_metadata, attach_hls_to_assets, resolve_hls_url
 from ..services.track_bbox import _haversine_m
 from ..services.track_cache import MISS, TrackCache, track_rev
@@ -265,8 +266,11 @@ async def list_waypoints_detail(
     track = db.query(Track).filter(Track.id == track_id).first()
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
+    # A service needs its own permission, even on a public track (#6478).
     # Admins may access any track; otherwise enforce privacy
-    if not _is_admin(current_user):
+    if is_service_user(current_user):
+        require_service_permission(current_user, waypoints_read_permission(track_id))
+    elif not _is_admin(current_user):
         if not can_read_track(track, current_user):
             raise HTTPException(status_code=403, detail="Access denied")
 
@@ -1269,7 +1273,9 @@ async def get_waypoint_detail(
     if not waypoint:
         raise HTTPException(status_code=404, detail="Waypoint not found")
     track = db.query(Track).filter(Track.id == waypoint.track_id).first()
-    if not track or not can_read_track(track, current_user):
+    if is_service_user(current_user):
+        require_service_permission(current_user, waypoints_read_permission(waypoint.track_id))
+    elif not track or not can_read_track(track, current_user):
         raise HTTPException(status_code=403, detail="Access denied")
     media_files = db.query(MediaFile).filter(MediaFile.waypoint_id == waypoint_id).all()
     media = [MediaFileResponse(media_id=m.id, type=m.media_type, processing_state=m.processing_state, thumbnail_url=m.thumbnail_url, url=m.file_url, storage_object_id=getattr(m, 'storage_object_id', None)) for m in media_files]
