@@ -15,7 +15,7 @@
 
 3. **Deployment pipeline**
    - GitHub Actions workflows are in `.github/workflows/`.
-   - `dev.yml` runs on pushes to `dev` or PRs targeting `main`; it builds but does *not* deploy.
+   - `dev.yml` runs on pushes to `dev` only, never on pull requests (public repo, runner on the core, #7443); it builds but does *not* deploy.
    - `deploy.yml` runs on pushes to `main`; it builds and deploys via SSH using repo secrets (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_PORT`).
 
 4. **Deployment target**
