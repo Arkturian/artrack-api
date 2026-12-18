@@ -1,12 +1,11 @@
 name: Dev Branch CI
 
+# Kein pull_request (#7443): Das Repo ist öffentlich, der Runner läuft am Kern.
+# Ein Lauf aus einem fremden Fork würde dort Code ausführen.
 on:
   push:
     branches:
       - dev
-  pull_request:
-    branches:
-      - main
 
 jobs:
   build:
